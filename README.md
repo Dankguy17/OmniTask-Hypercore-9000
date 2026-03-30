@@ -30,11 +30,20 @@ npm run build
 - Focus session tracking ("Focus Reactor") + per-task time accumulation.
 - Event chronicle of state mutations.
 - Local persistence with schema migrations + state import/export.
+- Groq AI integration through `/api/ai/groq` with automatic offline fallback when `GROQ_API_KEY` is not set.
+- Fake checkout system via `/api/checkout` (microtransactions always grant for free).
+- Dedicated pricing and checkout pages at `/pricing` and `/checkout`.
 
 ## Project Structure
 
 ```txt
 app/
+  api/ai/groq/route.ts      # Groq proxy with fallback responses
+  api/checkout/route.ts     # Fake free checkout endpoint
+  pricing/page.tsx          # Pricing UI + single-product unlock flow
+  checkout/page.tsx         # Cart-based checkout simulator
+  ai-client.ts              # Client helper for Groq API requests
+  microcommerce.ts          # Product catalog + local vault helpers
   layout.tsx                # Root layout + metadata
   page.tsx                  # Main client UI and all view rendering
   hypercore.ts              # Domain model, reducer, metrics, migrations, seed state
@@ -54,5 +63,14 @@ docs/
 ## Notes
 
 - State is persisted to `localStorage` via `STORAGE_KEY` in `app/hypercore.ts`.
+- Commerce unlock state is persisted via `COMMERCE_STORAGE_KEY` in `app/microcommerce.ts`.
 - Theme and settings live in state and are reducer-controlled.
 - Build output is static-compatible for the default route.
+
+Optional environment variable:
+
+```bash
+GROQ_API_KEY=your_key_here
+```
+
+If not provided, AI actions still work using built-in fallback text generation.

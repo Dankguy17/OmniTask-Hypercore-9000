@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import {
   startTransition,
   useDeferredValue,
@@ -35,6 +36,19 @@ import {
   summarizeProjectMomentum,
   toDateOnlyKey,
 } from "./hypercore";
+import { callGroqAssistant } from "./ai-client";
+import {
+  AI_UNLOCK_PRODUCT_IDS,
+  COMMERCE_STORAGE_KEY,
+  CommerceVault,
+  MICRO_PRODUCTS,
+  createEmptyVault,
+  isUnlocked,
+  listedCreditsForProductIds,
+  mergeCheckoutGrant,
+  productById,
+  sanitizeVault,
+} from "./microcommerce";
 
 type ComposerDraft = {
   title: string;
@@ -54,6 +68,7 @@ type ProjectDraft = {
 };
 
 type PomodoroStatus = "idle" | "running" | "paused" | "finished";
+type ChargeSource = "app" | "pricing" | "checkout";
 
 const VIEW_LABELS: Record<ViewMode, string> = {
   "mission-control": "Mission Control",
@@ -95,12 +110,61 @@ const PROTOCOL_COMMANDS = [
   "focus",
   "done",
   "reopen",
+  "ai",
   "theme",
   "view",
   "rollover",
   "compact",
+  "pricing",
+  "checkout",
   "command",
 ];
+
+function commerceInitializer(): CommerceVault {
+  if (typeof window === "undefined") {
+    return createEmptyVault();
+  }
+  try {
+    const raw = window.localStorage.getItem(COMMERCE_STORAGE_KEY);
+    if (!raw) {
+      return createEmptyVault();
+    }
+    return sanitizeVault(JSON.parse(raw));
+  } catch {
+    return createEmptyVault();
+  }
+}
+
+function parseAIDraft(raw: string): {
+  title: string;
+  description: string;
+  priority: TaskEntity["priority"];
+  energy: TaskEntity["energy"];
+} {
+  const lines = raw
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const title = (lines[0] ?? "AI Drafted Task").replace(/^[-*\d.\s]+/, "").slice(0, 120);
+  const description = lines.slice(1).join(" ").slice(0, 1200) || "AI generated from context.";
+  const lowered = raw.toLowerCase();
+  const priority: TaskEntity["priority"] = lowered.includes("critical")
+    ? "critical"
+    : lowered.includes("important")
+      ? "important"
+      : "normal";
+  const energy: TaskEntity["energy"] = lowered.includes("high energy")
+    ? "high"
+    : lowered.includes("low energy")
+      ? "low"
+      : "medium";
+  return {
+    title,
+    description,
+    priority,
+    energy,
+  };
+}
 
 function formatDateTime(iso: string | null): string {
   if (!iso) {
@@ -216,12 +280,47 @@ function TinyButton({
   );
 }
 
+function MicroPayButton({
+  productId,
+  unlocked,
+  busy,
+  onPay,
+}: {
+  productId: string;
+  unlocked: boolean;
+  busy: boolean;
+  onPay: (productId: string) => void;
+}) {
+  const product = productById(productId);
+  if (!product) {
+    return null;
+  }
+  return (
+    <button
+      type="button"
+      className={unlocked ? "ghost-button micro-pay-button micro-pay-button--owned" : "primary-button micro-pay-button"}
+      disabled={busy}
+      onClick={() => onPay(productId)}
+      title={product.perk}
+    >
+      {busy
+        ? "Granting..."
+        : unlocked
+          ? `${product.name} unlocked`
+          : `Pay ${product.priceCredits} credits (free)`}
+    </button>
+  );
+}
+
 function TaskCard({
   task,
   state,
   onSelect,
   onStatus,
   onComplete,
+  onMicroPay,
+  instantCompleteUnlocked,
+  microPayBusy,
   compact,
 }: {
   task: TaskEntity;
@@ -229,6 +328,9 @@ function TaskCard({
   onSelect: (taskId: string) => void;
   onStatus: (taskId: string, status: TaskStatus) => void;
   onComplete: (taskId: string) => void;
+  onMicroPay: (productId: string) => void;
+  instantCompleteUnlocked: boolean;
+  microPayBusy: boolean;
   compact: boolean;
 }) {
   const project = state.projects[task.projectId];
@@ -267,6 +369,17 @@ function TaskCard({
           <TinyButton label="Set Review" onClick={() => onStatus(task.id, "review")} />
         )}
         <TinyButton label="Block" tone="danger" onClick={() => onStatus(task.id, "blocked")} />
+        {instantCompleteUnlocked && task.status !== "done" ? (
+          <TinyButton label="Instant Complete ++" tone="success" onClick={() => onComplete(task.id)} />
+        ) : null}
+        {!instantCompleteUnlocked ? (
+          <MicroPayButton
+            productId="instant-complete-button"
+            unlocked={false}
+            busy={microPayBusy}
+            onPay={onMicroPay}
+          />
+        ) : null}
       </div>
     </article>
   );
@@ -276,11 +389,25 @@ function TaskInspector({
   state,
   task,
   dispatch,
+  onAIRewriteTask,
+  aiBusy,
+  aiOutput,
+  aiSource,
+  inspectorUnlocked,
+  onMicroPay,
+  microPayBusy,
   onClose,
 }: {
   state: AppState;
   task: TaskEntity;
   dispatch: (command: Command) => void;
+  onAIRewriteTask: (task: TaskEntity) => void;
+  aiBusy: boolean;
+  aiOutput: string;
+  aiSource: string;
+  inspectorUnlocked: boolean;
+  onMicroPay: (productId: string) => void;
+  microPayBusy: boolean;
   onClose: () => void;
 }) {
   const [checkpointDraft, setCheckpointDraft] = useState("");
@@ -410,6 +537,28 @@ function TaskInspector({
           ))}
         </div>
       </div>
+
+      <SectionTitle title="AI Inspector" subtitle="Groq-powered rewrite and de-risk pass." />
+      <div className="inspector__line">
+        <MicroPayButton
+          productId="ai-inspector-pro"
+          unlocked={inspectorUnlocked}
+          busy={microPayBusy}
+          onPay={onMicroPay}
+        />
+        <button
+          type="button"
+          className="primary-button"
+          disabled={!inspectorUnlocked || aiBusy}
+          onClick={() => onAIRewriteTask(task)}
+        >
+          {aiBusy ? "Analyzing..." : "AI Rewrite Task"}
+        </button>
+      </div>
+      <p className="muted">
+        Source: {aiSource || "n/a"} | Locked until unlock: {!inspectorUnlocked ? "yes" : "no"}
+      </p>
+      <pre className="ai-preview">{aiOutput || "Run AI rewrite to generate a concrete execution plan."}</pre>
     </aside>
   );
 }
@@ -417,9 +566,28 @@ function TaskInspector({
 function TaskComposer({
   state,
   dispatch,
+  aiDrafterUnlocked,
+  onAIDraft,
+  aiBusy,
+  aiOutput,
+  aiSource,
+  onMicroPay,
+  microPayBusy,
 }: {
   state: AppState;
   dispatch: (command: Command) => void;
+  aiDrafterUnlocked: boolean;
+  onAIDraft: () => Promise<{
+    title: string;
+    description: string;
+    priority: TaskEntity["priority"];
+    energy: TaskEntity["energy"];
+  } | null>;
+  aiBusy: boolean;
+  aiOutput: string;
+  aiSource: string;
+  onMicroPay: (productId: string) => void;
+  microPayBusy: boolean;
 }) {
   const activeProjects = Object.values(state.projects).filter((project) => !project.archived);
   const tagList = Object.values(state.tags);
@@ -514,11 +682,37 @@ function TaskComposer({
         })}
       </div>
       <div className="panel-actions">
+        <MicroPayButton
+          productId="ai-task-drafter"
+          unlocked={aiDrafterUnlocked}
+          busy={microPayBusy}
+          onPay={onMicroPay}
+        />
+        <button
+          type="button"
+          className="ghost-button"
+          disabled={!aiDrafterUnlocked || aiBusy}
+          onClick={async () => {
+            const generated = await onAIDraft();
+            if (!generated) {
+              return;
+            }
+            setDraft((previous) => ({
+              ...previous,
+              title: generated.title,
+              description: generated.description,
+              priority: generated.priority,
+              energy: generated.energy,
+            }));
+          }}
+        >
+          {aiBusy ? "Drafting..." : "AI Draft Task"}
+        </button>
         <button
           type="button"
           className="primary-button"
           onClick={() => {
-            if (!draft.title.trim() || !draft.projectId) return;
+            if (!draft.title.trim() || !activeProjectId) return;
             dispatch({
               type: "task/create",
               payload: {
@@ -545,6 +739,10 @@ function TaskComposer({
           Create Hyper Task
         </button>
       </div>
+      <p className="muted">AI source: {aiSource || "n/a"}</p>
+      <pre className="ai-preview ai-preview--compact">
+        {aiOutput || "AI draft output appears here after unlock + generate."}
+      </pre>
     </section>
   );
 }
@@ -743,6 +941,85 @@ function PomodoroPanel({
   );
 }
 
+function AICommercePanel({
+  visibleTasks,
+  unlockedAICount,
+  copilotUnlocked,
+  analyticsUnlocked,
+  onMicroPay,
+  microPayBusy,
+  onGenerateBrief,
+  onGenerateCheckoutCopy,
+  aiBusy,
+  aiOutput,
+  aiSource,
+}: {
+  visibleTasks: TaskEntity[];
+  unlockedAICount: number;
+  copilotUnlocked: boolean;
+  analyticsUnlocked: boolean;
+  onMicroPay: (productId: string) => void;
+  microPayBusy: boolean;
+  onGenerateBrief: () => void;
+  onGenerateCheckoutCopy: () => void;
+  aiBusy: boolean;
+  aiOutput: string;
+  aiSource: string;
+}) {
+  const listedAll = listedCreditsForProductIds(MICRO_PRODUCTS.map((product) => product.id));
+  return (
+    <section className="panel">
+      <SectionTitle title="AI + Commerce Hub" subtitle="Groq integrations and fake microtransaction controls." />
+      <div className="panel-actions">
+        <MicroPayButton
+          productId="ai-copilot-core"
+          unlocked={copilotUnlocked}
+          busy={microPayBusy}
+          onPay={onMicroPay}
+        />
+        <MicroPayButton
+          productId="analytics-quant-pack"
+          unlocked={analyticsUnlocked}
+          busy={microPayBusy}
+          onPay={onMicroPay}
+        />
+      </div>
+      <div className="panel-actions">
+        <button
+          type="button"
+          className="ghost-button"
+          disabled={!copilotUnlocked || aiBusy}
+          onClick={onGenerateBrief}
+        >
+          {aiBusy ? "Generating..." : "Generate AI Daily Brief"}
+        </button>
+        <button
+          type="button"
+          className="ghost-button"
+          disabled={!copilotUnlocked || aiBusy}
+          onClick={onGenerateCheckoutCopy}
+        >
+          {aiBusy ? "Generating..." : "Generate Checkout Copy"}
+        </button>
+      </div>
+      <p className="muted">
+        Visible tasks: {visibleTasks.length} | Unlocked AI products: {unlockedAICount}
+      </p>
+      <p className="muted">Catalog listed credits: {listedAll} | Actual checkout charge: 0</p>
+      <p className="muted">AI source: {aiSource || "n/a"}</p>
+      <pre className="ai-preview">{aiOutput || "Run a Groq action to populate this panel."}</pre>
+      <div className="panel-actions">
+        <Link className="ghost-button" href="/pricing">
+          Open Pricing
+        </Link>
+        <Link className="primary-button" href="/checkout">
+          Open Checkout
+        </Link>
+      </div>
+    </section>
+  );
+}
+
 function CommandPalette({
   isOpen,
   draft,
@@ -799,12 +1076,18 @@ function MatrixView({
   onSelect,
   onStatus,
   onComplete,
+  onMicroPay,
+  instantCompleteUnlocked,
+  microPayBusy,
 }: {
   tasks: TaskEntity[];
   state: AppState;
   onSelect: (taskId: string) => void;
   onStatus: (taskId: string, status: TaskStatus) => void;
   onComplete: (taskId: string) => void;
+  onMicroPay: (productId: string) => void;
+  instantCompleteUnlocked: boolean;
+  microPayBusy: boolean;
 }) {
   const q1 = tasks.filter((task) => PRIORITY_VALUE[task.priority] >= 4 && task.dueAt && getRelativeDueLabel(task.dueAt).includes("Due"));
   const q2 = tasks.filter((task) => PRIORITY_VALUE[task.priority] >= 4 && (!task.dueAt || !getRelativeDueLabel(task.dueAt).includes("Due")));
@@ -832,6 +1115,9 @@ function MatrixView({
                 onSelect={onSelect}
                 onStatus={onStatus}
                 onComplete={onComplete}
+                onMicroPay={onMicroPay}
+                instantCompleteUnlocked={instantCompleteUnlocked}
+                microPayBusy={microPayBusy}
                 compact={true}
               />
             ))}
@@ -848,6 +1134,9 @@ function KanbanView({
   onSelect,
   onStatus,
   onComplete,
+  onMicroPay,
+  instantCompleteUnlocked,
+  microPayBusy,
   compact,
 }: {
   tasks: TaskEntity[];
@@ -855,6 +1144,9 @@ function KanbanView({
   onSelect: (taskId: string) => void;
   onStatus: (taskId: string, status: TaskStatus) => void;
   onComplete: (taskId: string) => void;
+  onMicroPay: (productId: string) => void;
+  instantCompleteUnlocked: boolean;
+  microPayBusy: boolean;
   compact: boolean;
 }) {
   return (
@@ -873,6 +1165,9 @@ function KanbanView({
                   onSelect={onSelect}
                   onStatus={onStatus}
                   onComplete={onComplete}
+                  onMicroPay={onMicroPay}
+                  instantCompleteUnlocked={instantCompleteUnlocked}
+                  microPayBusy={microPayBusy}
                   compact={compact}
                 />
               ))}
@@ -1278,6 +1573,12 @@ export default function HomePage() {
   const deferredQuery = useDeferredValue(state.ui.query);
   const [calendarDate, setCalendarDate] = useState<Date>(() => new Date());
   const [protocolOutput, setProtocolOutput] = useState("Protocol console ready.");
+  const [commerceVault, setCommerceVault] = useState<CommerceVault>(commerceInitializer);
+  const [commerceStatus, setCommerceStatus] = useState("Microtransaction system ready.");
+  const [busyProductId, setBusyProductId] = useState<string | null>(null);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiOutput, setAiOutput] = useState("");
+  const [aiSource, setAiSource] = useState("n/a");
 
   const visibleTasks = sortTasks(
     Object.values(state.tasks).filter((task) => {
@@ -1309,6 +1610,11 @@ export default function HomePage() {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
+    window.localStorage.setItem(COMMERCE_STORAGE_KEY, JSON.stringify(commerceVault));
+  }, [commerceVault]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
     const handleStorage = (event: StorageEvent) => {
       if (event.key !== STORAGE_KEY || !event.newValue) return;
       try {
@@ -1320,6 +1626,21 @@ export default function HomePage() {
     };
     window.addEventListener("storage", handleStorage);
     return () => window.removeEventListener("storage", handleStorage);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleCommerceStorage = (event: StorageEvent) => {
+      if (event.key !== COMMERCE_STORAGE_KEY || !event.newValue) return;
+      try {
+        const parsed = JSON.parse(event.newValue);
+        setCommerceVault(sanitizeVault(parsed));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener("storage", handleCommerceStorage);
+    return () => window.removeEventListener("storage", handleCommerceStorage);
   }, []);
 
   useEffect(() => {
@@ -1342,6 +1663,143 @@ export default function HomePage() {
   }, []);
 
   const [commandDraft, setCommandDraft] = useState("");
+
+  const runCheckoutGrant = async (productIds: string[], source: ChargeSource) => {
+    const validIds = productIds
+      .map((id) => productById(id)?.id ?? null)
+      .filter((id): id is string => Boolean(id));
+    if (validIds.length === 0) {
+      setCommerceStatus("No valid product selected.");
+      return;
+    }
+    setBusyProductId(validIds[0]);
+    setCommerceStatus(`Processing fake checkout for ${validIds.join(", ")}...`);
+    try {
+      const response = await fetch("/api/checkout", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          productIds: validIds,
+          source,
+        }),
+      });
+      const payload = (await response.json()) as {
+        ok: boolean;
+        grantedProductIds?: string[];
+        listedCredits?: number;
+        chargedCredits?: number;
+        message?: string;
+      };
+      if (!payload.ok || !payload.grantedProductIds) {
+        setCommerceStatus(payload.message ?? "Checkout failed.");
+        return;
+      }
+      setCommerceVault((previous) =>
+        mergeCheckoutGrant(previous, {
+          productIds: payload.grantedProductIds ?? [],
+          listedCredits: payload.listedCredits ?? 0,
+          chargedCredits: payload.chargedCredits ?? 0,
+          note: payload.message ?? "Checkout granted.",
+          source,
+        }),
+      );
+      setCommerceStatus(payload.message ?? "Unlock granted.");
+    } catch {
+      setCommerceStatus("Checkout network issue.");
+    } finally {
+      setBusyProductId(null);
+    }
+  };
+
+  const runGroq = async (input: Parameters<typeof callGroqAssistant>[0]) => {
+    setAiBusy(true);
+    try {
+      const response = await callGroqAssistant(input);
+      setAiOutput(response.text);
+      setAiSource(`${response.source}:${response.model}`);
+      if (response.error) {
+        setProtocolOutput(`AI fallback notice: ${response.error}`);
+      }
+      return response;
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const aiCopilotUnlocked = isUnlocked(commerceVault, "ai-copilot-core");
+  const aiDrafterUnlocked = isUnlocked(commerceVault, "ai-task-drafter");
+  const aiInspectorUnlocked = isUnlocked(commerceVault, "ai-inspector-pro");
+  const instantCompleteUnlocked = isUnlocked(commerceVault, "instant-complete-button");
+  const analyticsUnlocked = isUnlocked(commerceVault, "analytics-quant-pack");
+
+  const runAIDailyBrief = async () => {
+    if (!aiCopilotUnlocked) {
+      setProtocolOutput("AI Copilot is locked. Unlock it first.");
+      return;
+    }
+    const context = visibleTasks
+      .slice(0, 8)
+      .map((task) => `${task.title} | status:${task.status} priority:${task.priority} due:${formatDateShort(task.dueAt)}`)
+      .join("\n");
+    await runGroq({
+      mode: "productivity-brief",
+      prompt: "Generate a concise priority brief for today with actions.",
+      context,
+      temperature: 0.4,
+      maxTokens: 420,
+    });
+  };
+
+  const runAICheckoutCopy = async () => {
+    if (!aiCopilotUnlocked) {
+      setProtocolOutput("AI Copilot is locked. Unlock it first.");
+      return;
+    }
+    await runGroq({
+      mode: "checkout-copy",
+      prompt: "Write punchy checkout microcopy for fake free payments.",
+      context: `Catalog size: ${MICRO_PRODUCTS.length}. Listed credits total: ${listedCreditsForProductIds(
+        MICRO_PRODUCTS.map((product) => product.id),
+      )}.`,
+      temperature: 0.7,
+      maxTokens: 280,
+    });
+  };
+
+  const runAIDraftTask = async () => {
+    if (!aiDrafterUnlocked) {
+      setProtocolOutput("AI Task Drafter is locked. Unlock it first.");
+      return null;
+    }
+    const context = visibleTasks
+      .slice(0, 6)
+      .map((task) => `${task.title} (${task.status}, ${task.priority})`)
+      .join("\n");
+    const response = await runGroq({
+      mode: "task-draft",
+      prompt: "Draft a high-impact task we should do next.",
+      context,
+      temperature: 0.6,
+      maxTokens: 340,
+    });
+    return parseAIDraft(response.text);
+  };
+
+  const runAIRewriteForTask = async (task: TaskEntity) => {
+    if (!aiInspectorUnlocked) {
+      setProtocolOutput("AI Inspector Pro is locked. Unlock it first.");
+      return;
+    }
+    await runGroq({
+      mode: "task-rewrite",
+      prompt: `Rewrite this task and suggest concrete action steps.\nTitle: ${task.title}\nDescription: ${task.description}`,
+      context: `Status:${task.status}\nPriority:${task.priority}\nEnergy:${task.energy}\nDue:${formatDateShort(task.dueAt)}`,
+      temperature: 0.45,
+      maxTokens: 420,
+    });
+  };
 
   const runCommandPaletteCommand = () => {
     const text = commandDraft.trim();
@@ -1395,6 +1853,9 @@ export default function HomePage() {
         dispatch({ type: "task/reopen", payload: { taskId: target.id } });
         setProtocolOutput(`Reopened "${target.title}".`);
       }
+    } else if (command === "ai") {
+      void runAIDailyBrief();
+      setProtocolOutput("Running Groq productivity brief...");
     } else if (command === "theme") {
       dispatch({ type: "settings/toggle-dark-mode" });
       setProtocolOutput("Toggled theme.");
@@ -1412,6 +1873,10 @@ export default function HomePage() {
     } else if (command === "compact") {
       dispatch({ type: "ui/toggle-compact" });
       setProtocolOutput("Toggled compact cards.");
+    } else if (command === "pricing") {
+      window.location.href = "/pricing";
+    } else if (command === "checkout") {
+      window.location.href = "/checkout";
     } else if (command === "command") {
       setProtocolOutput("Protocol command acknowledged.");
     } else {
@@ -1473,6 +1938,22 @@ export default function HomePage() {
           >
             Command Palette (⌘/Ctrl+K)
           </button>
+          <button
+            type="button"
+            className="ghost-button"
+            onClick={() => {
+              void runCheckoutGrant(MICRO_PRODUCTS.map((product) => product.id), "app");
+            }}
+            disabled={busyProductId !== null}
+          >
+            Unlock Everything (Free)
+          </button>
+          <Link className="ghost-button" href="/pricing">
+            Pricing
+          </Link>
+          <Link className="ghost-button" href="/checkout">
+            Checkout
+          </Link>
         </div>
       </header>
 
@@ -1483,6 +1964,10 @@ export default function HomePage() {
         <StatChip label="Overdue" value={metrics.overdueTasks} />
         <StatChip label="Focus Today" value={metrics.focusMinutesToday} />
         <StatChip label="Chaos Index" value={metrics.chaosIndex} />
+        <StatChip label="Unlocked SKUs" value={commerceVault.unlockedProductIds.length} />
+        <StatChip label="Listed Credits" value={commerceVault.totalListedCredits} />
+        <StatChip label="Charged Credits" value={commerceVault.totalChargedCredits} />
+        <StatChip label="Commerce Status" value={commerceStatus} />
       </section>
 
       <section className="layout-grid">
@@ -1503,9 +1988,40 @@ export default function HomePage() {
             </div>
           </div>
 
-          <TaskComposer state={state} dispatch={dispatch} />
+          <TaskComposer
+            state={state}
+            dispatch={dispatch}
+            aiDrafterUnlocked={aiDrafterUnlocked}
+            onAIDraft={runAIDraftTask}
+            aiBusy={aiBusy}
+            aiOutput={aiOutput}
+            aiSource={aiSource}
+            onMicroPay={(productId) => {
+              void runCheckoutGrant([productId], "app");
+            }}
+            microPayBusy={busyProductId === "ai-task-drafter"}
+          />
           <ProjectComposer dispatch={dispatch} />
           <PomodoroPanel state={state} dispatch={dispatch} />
+          <AICommercePanel
+            visibleTasks={visibleTasks}
+            unlockedAICount={AI_UNLOCK_PRODUCT_IDS.filter((id) => isUnlocked(commerceVault, id)).length}
+            copilotUnlocked={aiCopilotUnlocked}
+            analyticsUnlocked={analyticsUnlocked}
+            onMicroPay={(productId) => {
+              void runCheckoutGrant([productId], "app");
+            }}
+            microPayBusy={Boolean(busyProductId)}
+            onGenerateBrief={() => {
+              void runAIDailyBrief();
+            }}
+            onGenerateCheckoutCopy={() => {
+              void runAICheckoutCopy();
+            }}
+            aiBusy={aiBusy}
+            aiOutput={aiOutput}
+            aiSource={aiSource}
+          />
         </aside>
 
         <section className="content">
@@ -1569,6 +2085,11 @@ export default function HomePage() {
                     onSelect={onSelectTask}
                     onStatus={onStatusTask}
                     onComplete={onCompleteTask}
+                    onMicroPay={(productId) => {
+                      void runCheckoutGrant([productId], "app");
+                    }}
+                    instantCompleteUnlocked={instantCompleteUnlocked}
+                    microPayBusy={busyProductId === "instant-complete-button"}
                     compact={state.ui.compactCards}
                   />
                 ))}
@@ -1589,6 +2110,11 @@ export default function HomePage() {
                     onSelect={onSelectTask}
                     onStatus={onStatusTask}
                     onComplete={onCompleteTask}
+                    onMicroPay={(productId) => {
+                      void runCheckoutGrant([productId], "app");
+                    }}
+                    instantCompleteUnlocked={instantCompleteUnlocked}
+                    microPayBusy={busyProductId === "instant-complete-button"}
                     compact={state.ui.compactCards}
                   />
                 ))}
@@ -1603,6 +2129,11 @@ export default function HomePage() {
               onSelect={onSelectTask}
               onStatus={onStatusTask}
               onComplete={onCompleteTask}
+              onMicroPay={(productId) => {
+                void runCheckoutGrant([productId], "app");
+              }}
+              instantCompleteUnlocked={instantCompleteUnlocked}
+              microPayBusy={busyProductId === "instant-complete-button"}
               compact={state.ui.compactCards}
             />
           ) : null}
@@ -1614,6 +2145,11 @@ export default function HomePage() {
               onSelect={onSelectTask}
               onStatus={onStatusTask}
               onComplete={onCompleteTask}
+              onMicroPay={(productId) => {
+                void runCheckoutGrant([productId], "app");
+              }}
+              instantCompleteUnlocked={instantCompleteUnlocked}
+              microPayBusy={busyProductId === "instant-complete-button"}
             />
           ) : null}
 
@@ -1636,7 +2172,39 @@ export default function HomePage() {
             </section>
           ) : null}
 
-          {state.ui.activeView === "analytics" ? <AnalyticsView state={state} visibleTasks={visibleTasks} /> : null}
+          {state.ui.activeView === "analytics" ? (
+            <section className="analytics-stack">
+              <div className="panel">
+                <SectionTitle title="Analytics Upsell Layer" subtitle="Quant pack unlock adds AI report overlays." />
+                <div className="panel-actions">
+                  <MicroPayButton
+                    productId="analytics-quant-pack"
+                    unlocked={analyticsUnlocked}
+                    busy={busyProductId === "analytics-quant-pack"}
+                    onPay={(productId) => {
+                      void runCheckoutGrant([productId], "app");
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    disabled={!analyticsUnlocked || aiBusy}
+                    onClick={() => {
+                      void runAIDailyBrief();
+                    }}
+                  >
+                    {aiBusy ? "Generating..." : "Generate AI Analytics Note"}
+                  </button>
+                </div>
+                <pre className="ai-preview ai-preview--compact">
+                  {analyticsUnlocked
+                    ? aiOutput || "Generate AI analytics note for this dataset."
+                    : "Unlock Analytics Quantum Pack to enable generated commentary."}
+                </pre>
+              </div>
+              <AnalyticsView state={state} visibleTasks={visibleTasks} />
+            </section>
+          ) : null}
           {state.ui.activeView === "automation-lab" ? <AutomationLab state={state} dispatch={dispatch} /> : null}
           {state.ui.activeView === "chronicle" ? <ChronicleView state={state} /> : null}
           {state.ui.activeView === "debugger" ? (
@@ -1650,6 +2218,17 @@ export default function HomePage() {
             state={state}
             task={selectedTask}
             dispatch={dispatch}
+            onAIRewriteTask={(task) => {
+              void runAIRewriteForTask(task);
+            }}
+            aiBusy={aiBusy}
+            aiOutput={aiOutput}
+            aiSource={aiSource}
+            inspectorUnlocked={aiInspectorUnlocked}
+            onMicroPay={(productId) => {
+              void runCheckoutGrant([productId], "app");
+            }}
+            microPayBusy={busyProductId === "ai-inspector-pro"}
             onClose={() => dispatch({ type: "ui/set-selected-task", payload: { taskId: null } })}
           />
         ) : (
